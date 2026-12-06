@@ -298,46 +298,165 @@ async function syncConnectorToJenkinsController(
     if (!row.is_active_smtp) {
       return { ok: true, status: 'Synced', error: null };
     }
-    const useSsl = row.security_mode === 'SSL' ? 'true' : 'false';
-    const useTls = row.security_mode === 'STARTTLS' ? 'true' : 'false';
+    const useSsl = String(row.security_mode || '').toUpperCase() === 'SSL';
+    const useTls = String(row.security_mode || '').toUpperCase() === 'STARTTLS';
     const smtpPass = row.auth_type === 'None' ? '' : String(secret.smtp_password || '');
     const smtpUser = row.auth_type === 'None' ? '' : String(row.smtp_username || '');
+    const smtpCredId =
+      row.auth_type !== 'None' ? String(row.jenkins_credential_id || `smtp-${row.identifier}`).slice(0, 64) : '';
+    const extUseTls = useTls || (Boolean(smtpCredId) && !useSsl);
     const adminAddr = row.from_name
       ? `${row.from_name} <${row.from_email || 'cicd@example.com'}>`
       : String(row.from_email || 'cicd@example.com');
 
+    if (smtpCredId && smtpPass) {
+      const smtpCredXml = `<com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl>
+  <scope>GLOBAL</scope>
+  <id>${sanitizeXmlText(smtpCredId)}</id>
+  <description>${sanitizeXmlText(`Platform managed SMTP credential for ${row.name}`)}</description>
+  <username>${sanitizeXmlText(smtpUser)}</username>
+  <password>${sanitizeXmlText(smtpPass)}</password>
+</com.cloudbees.plugins.credentials.impl.UsernamePasswordCredentialsImpl>`;
+      const existingCred = await jenkinsFetchWithCrumb(
+        jCfg,
+        `/credentials/store/system/domain/_/credential/${encodeURIComponent(smtpCredId)}/api/json`
+      );
+      if (existingCred.ok) {
+        const updCred = await jenkinsFetchWithCrumb(
+          jCfg,
+          `/credentials/store/system/domain/_/credential/${encodeURIComponent(smtpCredId)}/config.xml`,
+          { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: smtpCredXml }
+        );
+        if (!updCred.ok) {
+          return { ok: false, status: 'Failed', error: `Failed updating Jenkins SMTP credential (${updCred.status}).` };
+        }
+      } else {
+        const crtCred = await jenkinsFetchWithCrumb(
+          jCfg,
+          '/credentials/store/system/domain/_/createCredentials',
+          { method: 'POST', headers: { 'Content-Type': 'application/xml' }, body: smtpCredXml }
+        );
+        if (!crtCred.ok) {
+          return { ok: false, status: 'Failed', error: `Failed creating Jenkins SMTP credential (${crtCred.status}).` };
+        }
+      }
+    }
+
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        smtp_host: String(row.smtp_host || '').trim(),
+        smtp_port: String(Number(row.smtp_port || 587)),
+        use_ssl: useSsl,
+        use_tls: extUseTls,
+        ext_use_tls: extUseTls,
+        debug_mode: true,
+        smtp_username: smtpUser,
+        smtp_password: smtpPass,
+        smtp_credential_id: smtpCredId,
+        admin_addr: adminAddr,
+        from_email: String(row.from_email || '').trim(),
+      }),
+      'utf8'
+    ).toString('base64');
+
     const groovy = `
+import groovy.json.JsonSlurper
 import jenkins.model.*
 import hudson.tasks.Mailer
+import hudson.util.Secret
+
+def cfg = new JsonSlurper().parseText(new String('${payloadB64}'.decodeBase64(), 'UTF-8'))
+def j = Jenkins.get()
 
 def jlc = JenkinsLocationConfiguration.get()
-jlc.setAdminAddress('${escapeGroovySingle(adminAddr)}')
-jlc.save()
+if (jlc != null) {
+  jlc.setAdminAddress(cfg.admin_addr as String)
+  jlc.save()
+}
 
-def mailer = Jenkins.instance.getDescriptorByType(Mailer.DescriptorImpl)
-mailer.setSmtpHost('${escapeGroovySingle(row.smtp_host || '')}')
-mailer.setSmtpPort('${Number(row.smtp_port || 587)}')
-mailer.setUseSsl(${useSsl})
-mailer.setUseTls(${useTls})
-mailer.setSmtpAuth('${escapeGroovySingle(smtpUser)}', '${escapeGroovySingle(smtpPass)}')
-mailer.setReplyToAddress('${escapeGroovySingle(row.from_email || '')}')
-mailer.save()
-
-try {
-  def ext = Jenkins.instance.getDescriptor('hudson.plugins.emailext.ExtendedEmailPublisher')
-  if (ext != null) {
-    ext.setSmtpHost('${escapeGroovySingle(row.smtp_host || '')}')
-    ext.setSmtpPort('${Number(row.smtp_port || 587)}')
-    ext.setUseSsl(${useSsl})
-    ext.setUseTls(${useTls})
-    if ('${escapeGroovySingle(smtpUser)}') {
-      ext.setSmtpUsername('${escapeGroovySingle(smtpUser)}')
-      ext.setSmtpPassword('${escapeGroovySingle(smtpPass)}')
-    }
-    ext.setDefaultSuffix('')
-    ext.save()
+def mailer = j.getDescriptorByType(Mailer.DescriptorImpl)
+if (mailer != null) {
+  mailer.setSmtpHost(cfg.smtp_host as String)
+  mailer.setSmtpPort(cfg.smtp_port as String)
+  mailer.setUseSsl((boolean) cfg.use_ssl)
+  if (mailer.metaClass.respondsTo(mailer, 'setUseTls', boolean)) {
+    mailer.setUseTls((boolean) cfg.use_tls)
   }
-} catch (ignored) {}
+  mailer.setReplyToAddress(cfg.from_email as String)
+  if (cfg.smtp_username) {
+    mailer.setSmtpAuth(cfg.smtp_username as String, cfg.smtp_password as String)
+  } else {
+    mailer.setSmtpAuth(null, null)
+  }
+  mailer.save()
+}
+
+def ext = j.getDescriptor('hudson.plugins.emailext.ExtendedEmailPublisher')
+if (ext != null) {
+  if (ext.metaClass.respondsTo(ext, 'setDebugMode', boolean)) {
+    ext.setDebugMode((boolean) cfg.debug_mode)
+  }
+  if (ext.metaClass.respondsTo(ext, 'getMailAccount')) {
+    def ma = ext.getMailAccount()
+    if (ma != null) {
+      if (ma.metaClass.respondsTo(ma, 'setSmtpHost', String)) {
+        ma.setSmtpHost(cfg.smtp_host as String)
+      }
+      if (ma.metaClass.respondsTo(ma, 'setSmtpPort', String)) {
+        ma.setSmtpPort(cfg.smtp_port as String)
+      }
+      if (ma.metaClass.respondsTo(ma, 'setUseSsl', boolean)) {
+        ma.setUseSsl((boolean) cfg.use_ssl)
+      }
+      if (ma.metaClass.respondsTo(ma, 'setUseTls', boolean)) {
+        ma.setUseTls((boolean) cfg.ext_use_tls)
+      }
+      if (ma.metaClass.respondsTo(ma, 'setCredentialsId', String)) {
+        ma.setCredentialsId(cfg.smtp_credential_id ? (cfg.smtp_credential_id as String) : null)
+      }
+      if (cfg.from_email && ma.metaClass.respondsTo(ma, 'setAddress', String)) {
+        ma.setAddress(cfg.from_email as String)
+      }
+    }
+  }
+  if (ext.metaClass.respondsTo(ext, 'setSmtpServer', String)) {
+    ext.setSmtpServer(cfg.smtp_host as String)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setSmtpHost', String)) {
+    ext.setSmtpHost(cfg.smtp_host as String)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setSmtpPort', String)) {
+    ext.setSmtpPort(cfg.smtp_port as String)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setUseSsl', boolean)) {
+    ext.setUseSsl((boolean) cfg.use_ssl)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setUseTls', boolean)) {
+    ext.setUseTls((boolean) cfg.ext_use_tls)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setDefaultContentType', String)) {
+    ext.setDefaultContentType('text/html')
+  }
+  if (ext.metaClass.respondsTo(ext, 'setDefaultReplyTo', String)) {
+    ext.setDefaultReplyTo(cfg.from_email as String)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setCharset', String)) {
+    ext.setCharset('UTF-8')
+  }
+  if (ext.metaClass.respondsTo(ext, 'setSmtpUsername', String)) {
+    ext.setSmtpUsername((cfg.smtp_username ?: '') as String)
+  }
+  if (ext.metaClass.respondsTo(ext, 'setSmtpPassword', Secret)) {
+    ext.setSmtpPassword(cfg.smtp_password ? Secret.fromString(cfg.smtp_password as String) : null)
+  } else if (ext.metaClass.respondsTo(ext, 'setSmtpPassword', String)) {
+    ext.setSmtpPassword((cfg.smtp_password ?: '') as String)
+  }
+  if (cfg.smtp_credential_id && ext.metaClass.respondsTo(ext, 'setSmtpAuthCredentialsId', String)) {
+    ext.setSmtpAuthCredentialsId(cfg.smtp_credential_id as String)
+  }
+  ext.save()
+}
+j.save()
 println('DEVFORGE_SMTP_SYNC_OK')
 `.trim();
 

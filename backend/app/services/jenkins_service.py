@@ -236,15 +236,19 @@ class JenkinsClient:
         admin_addr = f"{from_name.strip()} <{from_email.strip()}>" if from_name.strip() else from_email.strip()
         use_ssl = security_mode.upper() == "SSL"
         use_tls = security_mode.upper() == "STARTTLS"
+        effective_cred_id = smtp_credential_id if auth_type != "None" else ""
+        ext_use_tls = use_tls or (bool(effective_cred_id) and not use_ssl)
         payload_json = json.dumps(
             {
                 "smtp_host": smtp_host.strip(),
                 "smtp_port": str(smtp_port),
                 "use_ssl": use_ssl,
-                "use_tls": use_tls,
+                "use_tls": ext_use_tls,
+                "ext_use_tls": ext_use_tls,
+                "debug_mode": True,
                 "smtp_username": smtp_username.strip() if auth_type != "None" else "",
                 "smtp_password": smtp_password if auth_type != "None" else "",
-                "smtp_credential_id": smtp_credential_id if auth_type != "None" else "",
+                "smtp_credential_id": effective_cred_id,
                 "admin_addr": admin_addr,
                 "from_email": from_email.strip(),
             }
@@ -284,14 +288,56 @@ if (mailer != null) {{
 
 def ext = j.getDescriptorByType(hudson.plugins.emailext.ExtendedEmailPublisherDescriptor)
 if (ext != null) {{
-    ext.setSmtpServer(cfg.smtp_host as String)
-    ext.setSmtpPort(cfg.smtp_port as String)
-    ext.setUseSsl((boolean) cfg.use_ssl)
-    if (ext.metaClass.respondsTo(ext, 'setUseTls', boolean)) {{
-        ext.setUseTls((boolean) cfg.use_tls)
+    if (ext.metaClass.respondsTo(ext, 'setDebugMode', boolean)) {{
+        ext.setDebugMode((boolean) cfg.debug_mode)
     }}
-    ext.setDefaultContentType('text/html')
-    ext.setDefaultReplyTo(cfg.from_email as String)
+    if (ext.metaClass.respondsTo(ext, 'getMailAccount')) {{
+        def ma = ext.getMailAccount()
+        if (ma != null) {{
+            if (ma.metaClass.respondsTo(ma, 'setSmtpHost', String)) {{
+                ma.setSmtpHost(cfg.smtp_host as String)
+            }}
+            if (ma.metaClass.respondsTo(ma, 'setSmtpPort', String)) {{
+                ma.setSmtpPort(cfg.smtp_port as String)
+            }}
+            if (ma.metaClass.respondsTo(ma, 'setUseSsl', boolean)) {{
+                ma.setUseSsl((boolean) cfg.use_ssl)
+            }}
+            if (ma.metaClass.respondsTo(ma, 'setUseTls', boolean)) {{
+                ma.setUseTls((boolean) cfg.ext_use_tls)
+            }}
+            if (ma.metaClass.respondsTo(ma, 'setCredentialsId', String)) {{
+                ma.setCredentialsId(cfg.smtp_credential_id ? (cfg.smtp_credential_id as String) : null)
+            }}
+            if (cfg.from_email && ma.metaClass.respondsTo(ma, 'setAddress', String)) {{
+                ma.setAddress(cfg.from_email as String)
+            }}
+        }}
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setSmtpServer', String)) {{
+        ext.setSmtpServer(cfg.smtp_host as String)
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setSmtpHost', String)) {{
+        ext.setSmtpHost(cfg.smtp_host as String)
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setSmtpPort', String)) {{
+        ext.setSmtpPort(cfg.smtp_port as String)
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setUseSsl', boolean)) {{
+        ext.setUseSsl((boolean) cfg.use_ssl)
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setUseTls', boolean)) {{
+        ext.setUseTls((boolean) cfg.ext_use_tls)
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setDefaultContentType', String)) {{
+        ext.setDefaultContentType('text/html')
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setDefaultReplyTo', String)) {{
+        ext.setDefaultReplyTo(cfg.from_email as String)
+    }}
+    if (ext.metaClass.respondsTo(ext, 'setCharset', String)) {{
+        ext.setCharset('UTF-8')
+    }}
     if (ext.metaClass.respondsTo(ext, 'setSmtpUsername', String)) {{
         ext.setSmtpUsername((cfg.smtp_username ?: '') as String)
     }}
@@ -312,7 +358,7 @@ println "SMTP_CONFIGURED_OK"
         return {
             "email_ext_installed": installed_email_ext,
             "result": result,
-            "smtp_credential_id": smtp_credential_id or None,
+            "smtp_credential_id": effective_cred_id or None,
         }
 
     def ensure_approver_users_and_permissions(self, approvers: List[Dict[str, str]]) -> Dict[str, Any]:

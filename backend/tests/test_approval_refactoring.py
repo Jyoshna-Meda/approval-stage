@@ -629,3 +629,54 @@ def test_unauthorized_approver_rejected_and_smtp_sync_called(client, db_session)
         assert teams_resp.status_code == 201
         assert teams_resp.json()["jenkins_sync_status"] == "SYNCED"
         assert mock_secret.call_count == 1
+
+
+def test_configure_smtp_enables_debug_mode_and_emailext_tls_with_credentials():
+    import base64
+    import json
+    import re
+    from app.services.instance_resolver import ResolvedJenkinsClientConfig
+    from app.services.jenkins_service import JenkinsClient
+
+    client = JenkinsClient(
+        ResolvedJenkinsClientConfig(
+            instance_id="inst_1",
+            base_url="https://jenkins.acme.example.com",
+            username="cicd-automation",
+            api_token="tok",
+        )
+    )
+    captured_scripts = []
+
+    with patch.object(client, "ensure_plugin_installed", return_value=False), patch.object(
+        client, "ensure_username_password_credential"
+    ) as mock_cred, patch.object(
+        client, "run_groovy_script", side_effect=lambda s: captured_scripts.append(s) or "SMTP_CONFIGURED_OK"
+    ):
+        res = client.configure_smtp_and_emailext(
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            security_mode="None",
+            auth_type="AppPassword",
+            smtp_username="ci@example.com",
+            smtp_password="app-password",
+            from_email="ci@example.com",
+            from_name="CI Bot",
+            smtp_credential_id="smtp-gmail-relay",
+        )
+        assert res["smtp_credential_id"] == "smtp-gmail-relay"
+        assert mock_cred.call_count == 1
+        assert len(captured_scripts) == 1
+        groovy = captured_scripts[0]
+        assert "setDebugMode" in groovy
+        assert "getMailAccount" in groovy
+        assert "setCredentialsId" in groovy
+        assert "setUseTls" in groovy
+
+        m = re.search(r"new String\('([A-Za-z0-9+/=]+)'\.decodeBase64", groovy)
+        assert m is not None
+        payload = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+        assert payload["debug_mode"] is True
+        assert payload["ext_use_tls"] is True
+        assert payload["smtp_credential_id"] == "smtp-gmail-relay"
+
